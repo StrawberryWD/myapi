@@ -146,7 +146,7 @@ export async function onRequestGet({ env }) {
   catch (e) { return json({ ok: false, error: String(e && e.message || e) }, 500); }
 }
 
-async function ensureSchema(db) {
+export async function ensureSchema(db) {   // 社交接口也要用这些表
   if (schemaReady) return;
   await db.batch(SCHEMA.map((q) => db.prepare(q)));
   // 旧版本已建好的表补上「匿名 / 公开范围」列（已有则忽略报错）：旧的投票和问卷保持原来的行为（匿名、投完 / 填完才能看结果）
@@ -164,6 +164,7 @@ async function ensureSchema(db) {
 }
 
 import { recordAccess } from '../../_lib/loginlog.js';
+import { socialCleanup, canReadMomentFile } from '../../_lib/social.js';
 
 export async function onRequestPost(ctx) {
   try { return await route({ request: ctx.request, env: ctx.env, params: ctx.params, waitUntil: ctx.waitUntil ? ctx.waitUntil.bind(ctx) : null }); }
@@ -1195,6 +1196,7 @@ async function route({ request, env, params, waitUntil }) {
       const target = String(b.target || '').trim();
       if (!target) return fail('参数错误');
       if (ADMINS.includes(target.toLowerCase())) return fail('不能删除管理员账号', 403);
+      try { await socialCleanup(db, target); } catch (e) {}   // 群聊 / 动态
       await db.batch([
         ...userContentCleanup(db, target),
         db.prepare('DELETE FROM replies WHERE post_id IN (SELECT id FROM posts WHERE author = ?1)').bind(target),
@@ -1451,6 +1453,7 @@ async function canReadFile(db, user, f) {
   }
   if (await db.prepare("SELECT 1 AS x FROM drive_att a JOIN posts p ON p.id = a.ref WHERE a.file_id = ?1 AND a.kind = 'post'").bind(f.id).first()) return true;
   if (await db.prepare("SELECT 1 AS x FROM drive_att a JOIN dm_msgs m ON m.id = a.ref JOIN dm_convs c ON c.id = m.conv_id WHERE a.file_id = ?1 AND a.kind = 'dm' AND m.recalled = 0 AND (c.user_a = ?2 OR c.user_b = ?2)").bind(f.id, user).first()) return true;
+  if (await canReadMomentFile(db, user, f.id)) return true;   // 动态里的图片
   return false;
 }
 // 校验附件：必须是自己的文件 / 图片，数量不超限

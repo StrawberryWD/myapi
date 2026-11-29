@@ -101,6 +101,7 @@ export async function onRequestGet({ env }) {
 
 
 import { recordAccess } from '../_lib/loginlog.js';
+import { socialCleanup, SOCIAL_NAME_COLUMNS } from '../_lib/social.js';
 
 export async function onRequestPost(ctx) {
   try {
@@ -323,6 +324,7 @@ async function route({ request, env, params, waitUntil }) {
       ['topics', 'creator'], ['pins', 'by'], ['bookmark_folders', 'username'], ['bookmarks', 'username'],
       ['surveys', 'author'], ['survey_responses', 'username'],
       ['login_log', 'username'], ['post_hidden', 'username'], ['forum_mods', 'username'], ['forum_mods', 'granted_by'], ['drive_folders', 'owner'], ['drive_files', 'owner'], ['drive_shares', 'to_user'],
+      ...SOCIAL_NAME_COLUMNS,
     ];
     const st = [
       db.prepare('UPDATE users SET username = ?2, renamed_at = ?3 WHERE username = ?1').bind(oldName, nu, now),
@@ -358,6 +360,7 @@ async function route({ request, env, params, waitUntil }) {
     ]);
     // 同时清掉他在论坛的帖子和回复（论坛表还没建时忽略错误，不影响注销）
     try { await purgeForum(db, sess.username); } catch (e) {}
+    try { await socialCleanup(db, sess.username); } catch (e) {}   // 群聊 / 动态
     try { await db.prepare('DELETE FROM avatars WHERE username = ?').bind(sess.username).run(); } catch (e) {}
     return json({ ok: true });
   }
