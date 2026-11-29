@@ -80,19 +80,19 @@ async function membership(c, gid) {
 }
 const sysStmt = (c, gid, data) => c.db.prepare("INSERT INTO g_msgs (group_id, sender, body, kind, created_at) VALUES (?1, ?2, ?3, 'sys', ?4)")
   .bind(gid, c.user, JSON.stringify(data), c.now);
-// 校验邀请名单：存在、不是自己、双方没有拉黑关系。出错返回 { bad: 名字 }
+// 校验邀请名单：存在、不是自己、双方没有拉黑关系。出错返回 { bad: 名字 }。名单用 json_each 一次查完
 async function checkInvitees(c, names) {
   const list = [...new Set((Array.isArray(names) ? names : []).map((x) => String(x).trim()).filter((x) => x && x !== c.user))];
   if (list.length > L.MEMBERS) return { tooMany: true };
-  const out = [];
-  for (const n of list) {
-    const u = await c.db.prepare('SELECT username FROM users WHERE username = ?1').bind(n).first();
-    const blocked = u && await c.db.prepare('SELECT 1 AS x FROM blocks WHERE (blocker = ?1 AND blocked = ?2) OR (blocker = ?2 AND blocked = ?1)').bind(c.user, n).first();
-    if (!u || blocked) return { bad: n };
-    out.push(u.username);
-  }
-  return { list: out };
+  const { results } = await c.db.prepare(`SELECT u.username FROM users u WHERE u.username IN (SELECT value FROM json_each(?2))
+      AND NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.blocker = ?1 AND k.blocked = u.username) OR (k.blocker = u.username AND k.blocked = ?1))`)
+    .bind(c.user, JSON.stringify(list)).all();
+  const found = new Set(results.map((r) => r.username));
+  const bad = list.find((n) => !found.has(n));
+  return bad === undefined ? { list } : { bad };
 }
+const addMembers = (c, gid, users, from) => c.db.prepare('INSERT OR IGNORE INTO g_members (group_id, username, joined_at, from_id, read_id) SELECT ?1, value, ?2, ?3, ?3 FROM json_each(?4)')
+  .bind(gid, c.now, from, JSON.stringify(users));
 function parseMsg(r, user) {
   const sys = r.kind === 'sys';
   let data = null;
@@ -203,13 +203,13 @@ async function seenAt(c) {
   const r = await c.db.prepare('SELECT seen_at FROM notif_seen WHERE username = ?1').bind(c.user).first();
   return r ? r.seen_at : 0;
 }
-async function unreadCounts(c) {
+async function unreadCounts(c, notifCount) {
   const dm = await c.db.prepare(`SELECT COUNT(*) AS n FROM dm_msgs m JOIN dm_convs v ON v.id = m.conv_id
       WHERE m.sender != ?1 AND m.recalled = 0 AND (v.user_a = ?1 OR v.user_b = ?1)
         AND m.id > (CASE WHEN v.user_a = ?1 THEN MAX(v.a_read, v.a_clear) ELSE MAX(v.b_read, v.b_clear) END)`).bind(c.user).first();
   const group = await c.db.prepare(`SELECT COUNT(*) AS n FROM g_members me JOIN g_msgs m ON m.group_id = me.group_id AND m.id > me.read_id
       WHERE me.username = ?1 AND me.muted = 0 AND m.sender != ?1 AND m.kind = 'text' AND m.recalled = 0`).bind(c.user).first();
-  const notif = (await collectNotifs(c, await seenAt(c), 100)).length;
+  const notif = notifCount !== undefined ? notifCount : (await collectNotifs(c, await seenAt(c), 100)).length;
   return { dm: dm.n, group: group.n, notif };
 }
 
@@ -227,24 +227,29 @@ const ACTIONS = {
     const r = await c.db.prepare('INSERT INTO g_groups (name, owner, created_at, last_at) VALUES (?1, ?2, ?3, ?3)').bind(name, c.user, c.now).run();
     const id = r.meta.last_row_id;
     await c.db.batch([
-      ...[c.user, ...inv.list].map((u) => c.db.prepare('INSERT OR IGNORE INTO g_members (group_id, username, joined_at) VALUES (?1, ?2, ?3)').bind(id, u, c.now)),
+      addMembers(c, id, [c.user, ...inv.list], 0),
       sysStmt(c, id, { t: 'create', by: c.user, users: inv.list }),
     ]);
     return json({ ok: true, id });
   },
 
   async group_list(c) {
-    const { results } = await c.db.prepare(`SELECT g.id, g.name, g.owner, g.last_at, me.muted, me.read_id, me.from_id,
+    const { results } = await c.db.prepare(`SELECT g.id, g.name, g.owner, g.last_at, me.muted,
           (SELECT COUNT(*) FROM g_members x WHERE x.group_id = g.id) AS members,
-          (SELECT COUNT(*) FROM g_msgs m WHERE m.group_id = g.id AND m.id > me.read_id AND m.sender != ?1 AND m.kind = 'text' AND m.recalled = 0) AS unread
+          (SELECT COUNT(*) FROM g_msgs m WHERE m.group_id = g.id AND m.id > me.read_id AND m.sender != ?1 AND m.kind = 'text' AND m.recalled = 0) AS unread,
+          (SELECT MAX(m.id) FROM g_msgs m WHERE m.group_id = g.id AND m.id > me.from_id) AS last_id
         FROM g_members me JOIN g_groups g ON g.id = me.group_id WHERE me.username = ?1 ORDER BY g.last_at DESC LIMIT 100`).bind(c.user).all();
-    const out = [];
-    for (const g of results) {
-      const last = await c.db.prepare('SELECT * FROM g_msgs WHERE group_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT 1').bind(g.id, g.from_id).first();
-      const lm = last ? parseMsg(last, c.user) : null;
-      if (lm) lm.body = cut(lm.body, 60);
-      out.push({ id: g.id, name: g.name, owner: g.owner, members: g.members, muted: !!g.muted, unread: g.unread, last_at: g.last_at, last: lm });
+    const lastIds = results.map((g) => g.last_id).filter(Boolean);
+    const lasts = new Map();
+    if (lastIds.length) {
+      const q = await c.db.prepare('SELECT * FROM g_msgs WHERE id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(lastIds)).all();
+      for (const m of q.results) lasts.set(m.id, m);
     }
+    const out = results.map((g) => {
+      const lm = lasts.has(g.last_id) ? parseMsg(lasts.get(g.last_id), c.user) : null;
+      if (lm) lm.body = cut(lm.body, 60);
+      return { id: g.id, name: g.name, owner: g.owner, members: g.members, muted: !!g.muted, unread: g.unread, last_at: g.last_at, last: lm };
+    });
     return json({ ok: true, me: c.user, groups: out });
   },
 
@@ -326,7 +331,7 @@ const ACTIONS = {
     if (have.size + add.length > L.MEMBERS) return fail('group_full');
     const max = (await c.db.prepare('SELECT MAX(id) AS m FROM g_msgs WHERE group_id = ?1').bind(g.id).first()).m || 0;
     await c.db.batch([
-      ...add.map((u) => c.db.prepare('INSERT OR IGNORE INTO g_members (group_id, username, joined_at, from_id, read_id) VALUES (?1, ?2, ?3, ?4, ?4)').bind(g.id, u, c.now, max)),
+      addMembers(c, g.id, add, max),
       sysStmt(c, g.id, { t: 'invite', by: c.user, users: add }),
       c.db.prepare('UPDATE g_groups SET last_at = ?2 WHERE id = ?1').bind(g.id, c.now),
     ]);
@@ -529,7 +534,8 @@ const ACTIONS = {
   // App 后台轮询：返回未读数，以及 since 之后的新私信 / 群消息 / 通知（用来弹系统通知）。不会把消息标记为已读。
   // 第一次调用不传 since，只返回未读数和当前时间。查询向前多看 5 秒，客户端按 id 去重。
   async sync(c) {
-    const out = { ok: true, now: c.now, unread: await unreadCounts(c), dm: [], groups: [], notifs: [] };
+    const unseen = await collectNotifs(c, await seenAt(c), 100);   // 只算一次，省查询次数
+    const out = { ok: true, now: c.now, unread: await unreadCounts(c, unseen.length), dm: [], groups: [], notifs: [] };
     const since = toInt(c.b.since);
     if (!since) return json(out);
     const from = Math.max(since - 5000, c.now - 3 * 86400000);
@@ -542,7 +548,7 @@ const ACTIONS = {
         WHERE me.username = ?1 AND me.muted = 0 AND m.sender != ?1 AND m.kind = 'text' AND m.recalled = 0 AND m.created_at > ?2
           AND NOT EXISTS (SELECT 1 FROM blocks k WHERE k.blocker = ?1 AND k.blocked = m.sender)
         ORDER BY m.id DESC LIMIT ?3`).bind(c.user, from, L.SYNC).all()).results.reverse();
-    out.notifs = await collectNotifs(c, Math.max(from, await seenAt(c)), L.SYNC);
+    out.notifs = unseen.filter((x) => x.at > from).slice(0, L.SYNC);
     return json(out);
   },
 };

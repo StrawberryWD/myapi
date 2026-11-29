@@ -100,22 +100,28 @@ export async function removeGroup(db, groupId) {
   ]);
 }
 
-// 注销账号：删掉他的动态、评论、点赞、群消息，退出所有群
+// 注销账号：删掉他的动态、评论、点赞、群消息，退出所有群。
+// 全部用整批的语句，不按条数循环（Cloudflare 免费版限制单次请求的查询次数）
 export async function socialCleanup(db, u) {
   await ensureSocialSchema(db);
-  const { results: mine } = await db.prepare('SELECT id FROM moments WHERE author = ?1').bind(u).all();
-  for (const m of mine) await removeMoment(db, m.id);
-  const { results: groups } = await db.prepare('SELECT group_id FROM g_members WHERE username = ?1').bind(u).all();
+  const mine = 'SELECT id FROM moments WHERE author = ?1';
+  await dropImages(db, 'moment', 'ref IN (SELECT id FROM moments WHERE author = ?2)', u);
+  await dropImages(db, 'gmsg', 'ref IN (SELECT id FROM g_msgs WHERE sender = ?2)', u);
   await db.batch([
-    db.prepare('DELETE FROM moment_likes WHERE username = ?1').bind(u),
-    db.prepare('DELETE FROM moment_comments WHERE author = ?1').bind(u),
+    db.prepare(`DELETE FROM moment_likes WHERE username = ?1 OR moment_id IN (${mine})`).bind(u),
+    db.prepare(`DELETE FROM moment_comments WHERE author = ?1 OR moment_id IN (${mine})`).bind(u),
+    db.prepare(`DELETE FROM moment_tags WHERE moment_id IN (${mine})`).bind(u),
+    db.prepare(`DELETE FROM moment_mentions WHERE username = ?1 OR moment_id IN (${mine})`).bind(u),
     db.prepare('UPDATE moment_comments SET reply_to = NULL WHERE reply_to = ?1').bind(u),
-    db.prepare('DELETE FROM moment_mentions WHERE username = ?1').bind(u),
+    db.prepare('DELETE FROM moments WHERE author = ?1').bind(u),
     db.prepare('DELETE FROM g_msgs WHERE sender = ?1').bind(u),
     db.prepare('DELETE FROM g_members WHERE username = ?1').bind(u),
     db.prepare('DELETE FROM notif_seen WHERE username = ?1').bind(u),
+    // 他当群主的群：交给最早入群的人；没人剩下的群删掉
+    db.prepare('UPDATE g_groups SET owner = COALESCE((SELECT username FROM g_members m WHERE m.group_id = g_groups.id ORDER BY joined_at, rowid LIMIT 1), owner) WHERE owner = ?1').bind(u),
+    db.prepare('DELETE FROM g_msgs WHERE group_id NOT IN (SELECT group_id FROM g_members)'),
+    db.prepare('DELETE FROM g_groups WHERE id NOT IN (SELECT group_id FROM g_members)'),
   ]);
-  for (const g of groups) await afterLeave(db, g.group_id);
 }
 
 // 改用户名时要一起换名字的列（api/[action].js 的 rename 用）
