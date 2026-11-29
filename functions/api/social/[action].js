@@ -4,7 +4,7 @@
 
 import { recordAccess } from '../../_lib/loginlog.js';
 import { ensureSchema } from '../forum/[action].js';
-import { ensureSocialSchema, momentVisible, removeMoment, removeGroup, afterLeave } from '../../_lib/social.js';
+import { ensureSocialSchema, momentVisible, removeMoment, removeGroup, afterLeave, dropMessageImages } from '../../_lib/social.js';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -27,7 +27,7 @@ const EMSG = {
   msg_empty: '消息不能为空', msg_len: '消息最多 500 字', msg_limit: '今天发的消息太多了，明天再试', msg_gone: '消息不存在', recall_time: '只能撤回 2 分钟内的消息',
   too_fast: '操作太快啦，稍等几秒再试',
   moment_gone: '这条动态不存在或你看不到', moment_empty: '写点什么再发吧', moment_len: '动态最多 1000 字', moment_limit: '今天发的动态太多了，明天再试',
-  moment_repost: '只能转发公开的动态', att_gone: '图片不存在', att_many: '最多 9 张图片',
+  moment_repost: '只能转发公开的动态', att_gone: '图片不存在', att_many: '最多 9 张图片', msg_att: '一条消息只能带一张图片',
   comment_empty: '评论不能为空', comment_len: '评论最多 300 字', comment_full: '这条动态评论已满', comment_gone: '评论不存在', forbidden: '没有权限',
 };
 const fail = (code, status = 400, extra) => json({ ok: false, error: EMSG[code] || code, code, ...(extra || {}) }, status);
@@ -271,7 +271,14 @@ const ACTIONS = {
     if (max && !before) await c.db.prepare('UPDATE g_members SET read_id = MAX(read_id, ?3) WHERE group_id = ?1 AND username = ?2').bind(g.id, c.user, max).run();
     // 最近撤回的消息 id：轮询时让别人屏幕上的消息也变成“已撤回”
     const { results: rc } = await c.db.prepare('SELECT id FROM g_msgs WHERE group_id = ?1 AND recalled = 1 AND created_at > ?2').bind(g.id, c.now - L.RECALL_MS - 60000).all();
-    return json({ ok: true, me: c.user, group: { id: g.id, name: g.name, owner: g.owner, notice: g.notice, muted: !!g.muted }, hasMore, recalled: rc.map((x) => x.id), messages: rows.map((r) => parseMsg(r, c.user)) });
+    const atts = new Map();
+    if (rows.length) {
+      try {
+        const { results } = await c.db.prepare(`SELECT a.ref, f.id, f.mime FROM drive_att a JOIN drive_files f ON f.id = a.file_id WHERE a.kind = 'gmsg' AND a.ref IN (${marks(rows)})`).bind(...rows.map((r) => r.id)).all();
+        for (const r of results) { if (!atts.has(r.ref)) atts.set(r.ref, []); atts.get(r.ref).push({ id: r.id, kind: 'img', mime: r.mime }); }
+      } catch (e) {}
+    }
+    return json({ ok: true, me: c.user, group: { id: g.id, name: g.name, owner: g.owner, notice: g.notice, muted: !!g.muted }, hasMore, recalled: rc.map((x) => x.id), messages: rows.map((r) => ({ ...parseMsg(r, c.user), atts: r.recalled ? [] : (atts.get(r.id) || []) })) });
   },
 
   async group_send(c) {
@@ -279,13 +286,17 @@ const ACTIONS = {
     if (!g) return fail('group_gone', 404);
     const body = clean(c.b.body, L.MSG);
     if (body === null) return fail('msg_len');
-    if (!body) return fail('msg_empty');
+    const att = Array.isArray(c.b.att) ? c.b.att.map(String).filter((x) => /^[0-9a-f]{24}$/.test(x)) : [];
+    if (att.length > 1) return fail('msg_att');
+    if (att.length && !(await c.db.prepare("SELECT 1 AS x FROM drive_files WHERE owner = ?1 AND kind = 'img' AND id = ?2").bind(c.user, att[0]).first())) return fail('att_gone');
+    if (!body && !att.length) return fail('msg_empty');
     const last = await c.db.prepare("SELECT MAX(created_at) AS t FROM g_msgs WHERE sender = ?1 AND kind = 'text'").bind(c.user).first();
     if (last && last.t && c.now - last.t < L.MSG_GAP_MS) return fail('too_fast', 429);
     const day = await c.db.prepare('SELECT COUNT(*) AS n FROM g_msgs WHERE sender = ?1 AND created_at > ?2').bind(c.user, c.now - 86400000).first();
     if (day.n >= L.MSG_DAILY) return fail('msg_limit', 429);
     const r = await c.db.prepare('INSERT INTO g_msgs (group_id, sender, body, created_at) VALUES (?1, ?2, ?3, ?4)').bind(g.id, c.user, body, c.now).run();
     const mid = r.meta.last_row_id;
+    if (att.length) await c.db.prepare("INSERT OR IGNORE INTO drive_att (file_id, kind, ref) VALUES (?1, 'gmsg', ?2)").bind(att[0], mid).run();
     await c.db.batch([
       c.db.prepare('UPDATE g_groups SET last_at = ?2 WHERE id = ?1').bind(g.id, c.now),
       c.db.prepare('UPDATE g_members SET read_id = ?3 WHERE group_id = ?1 AND username = ?2').bind(g.id, c.user, mid),
@@ -298,6 +309,7 @@ const ACTIONS = {
     if (!m || m.sender !== c.user || m.kind !== 'text' || !(await membership(c, m.group_id))) return fail('msg_gone', 404);
     if (!m.recalled && c.now - m.created_at > L.RECALL_MS) return fail('recall_time');
     await c.db.prepare("UPDATE g_msgs SET recalled = 1, body = '' WHERE id = ?1").bind(m.id).run();
+    await dropMessageImages(c.db, m.id);
     return json({ ok: true });
   },
 

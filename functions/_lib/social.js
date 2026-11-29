@@ -45,25 +45,33 @@ export function momentVisible(m, user) {
   };
 }
 
-// 网盘图片权限：挂在某条动态上，且这个用户看得到那条动态
-export async function canReadMomentFile(db, user, fileId) {
+// 网盘图片权限：挂在某条动态上（且这个用户看得到那条动态），或挂在某条群消息上（且这个用户在群里、消息没撤回、是入群之后发的）
+export async function canReadSocialFile(db, user, fileId) {
   try {
     const v = momentVisible('m', user);
-    return !!(await db.prepare(`SELECT 1 AS x FROM drive_att a JOIN moments m ON m.id = a.ref WHERE a.file_id = ? AND a.kind = 'moment' AND ${v.sql} LIMIT 1`)
-      .bind(fileId, ...v.args).first());
-  } catch (e) { return false; /* 动态表还没建 */ }
+    if (await db.prepare(`SELECT 1 AS x FROM drive_att a JOIN moments m ON m.id = a.ref WHERE a.file_id = ? AND a.kind = 'moment' AND ${v.sql} LIMIT 1`)
+      .bind(fileId, ...v.args).first()) return true;
+    return !!(await db.prepare("SELECT 1 AS x FROM drive_att a JOIN g_msgs g ON g.id = a.ref JOIN g_members me ON me.group_id = g.group_id AND me.username = ?2 WHERE a.file_id = ?1 AND a.kind = 'gmsg' AND g.recalled = 0 AND g.id > me.from_id LIMIT 1")
+      .bind(fileId, user).first());
+  } catch (e) { return false; /* 动态 / 群聊表还没建 */ }
 }
 
-// 删一条动态：点赞、评论、话题、提及一起删；只挂在这里的图片进清理队列
-export async function removeMoment(db, id) {
-  const cond = "kind = 'img' AND id IN (SELECT file_id FROM drive_att WHERE kind = 'moment' AND ref = ?1) AND id NOT IN (SELECT file_id FROM drive_att WHERE NOT (kind = 'moment' AND ref = ?1))";
+// 去掉附件关系；只挂在这里的图片进清理队列。where 里用 ?2 指代 ref
+async function dropImages(db, kind, where, ref) {
+  const cond = `kind = 'img' AND id IN (SELECT file_id FROM drive_att WHERE kind = ?1 AND ${where}) AND id NOT IN (SELECT file_id FROM drive_att WHERE NOT (kind = ?1 AND ${where}))`;
   try {
     await db.batch([
-      db.prepare(`INSERT INTO drive_gc (repo, path, sha) SELECT repo, path, sha FROM drive_files WHERE ${cond}`).bind(id),
-      db.prepare(`DELETE FROM drive_files WHERE ${cond}`).bind(id),
-      db.prepare("DELETE FROM drive_att WHERE kind = 'moment' AND ref = ?1").bind(id),
+      db.prepare(`INSERT INTO drive_gc (repo, path, sha) SELECT repo, path, sha FROM drive_files WHERE ${cond}`).bind(kind, ref),
+      db.prepare(`DELETE FROM drive_files WHERE ${cond}`).bind(kind, ref),
+      db.prepare(`DELETE FROM drive_att WHERE kind = ?1 AND ${where}`).bind(kind, ref),
     ]);
   } catch (e) { /* 网盘表还没建 */ }
+}
+export const dropMessageImages = (db, msgId) => dropImages(db, 'gmsg', 'ref = ?2', msgId);
+
+// 删一条动态：点赞、评论、话题、提及、图片一起删
+export async function removeMoment(db, id) {
+  await dropImages(db, 'moment', 'ref = ?2', id);
   await db.batch([
     db.prepare('DELETE FROM moment_likes WHERE moment_id = ?1').bind(id),
     db.prepare('DELETE FROM moment_comments WHERE moment_id = ?1').bind(id),
@@ -84,6 +92,7 @@ export async function afterLeave(db, groupId) {
 }
 
 export async function removeGroup(db, groupId) {
+  await dropImages(db, 'gmsg', 'ref IN (SELECT id FROM g_msgs WHERE group_id = ?2)', groupId);
   await db.batch([
     db.prepare('DELETE FROM g_msgs WHERE group_id = ?1').bind(groupId),
     db.prepare('DELETE FROM g_members WHERE group_id = ?1').bind(groupId),

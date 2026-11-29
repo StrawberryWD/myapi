@@ -164,7 +164,7 @@ export async function ensureSchema(db) {   // 社交接口也要用这些表
 }
 
 import { recordAccess } from '../../_lib/loginlog.js';
-import { socialCleanup, canReadMomentFile } from '../../_lib/social.js';
+import { socialCleanup, canReadSocialFile } from '../../_lib/social.js';
 
 export async function onRequestPost(ctx) {
   try { return await route({ request: ctx.request, env: ctx.env, params: ctx.params, waitUntil: ctx.waitUntil ? ctx.waitUntil.bind(ctx) : null }); }
@@ -1453,7 +1453,7 @@ async function canReadFile(db, user, f) {
   }
   if (await db.prepare("SELECT 1 AS x FROM drive_att a JOIN posts p ON p.id = a.ref WHERE a.file_id = ?1 AND a.kind = 'post'").bind(f.id).first()) return true;
   if (await db.prepare("SELECT 1 AS x FROM drive_att a JOIN dm_msgs m ON m.id = a.ref JOIN dm_convs c ON c.id = m.conv_id WHERE a.file_id = ?1 AND a.kind = 'dm' AND m.recalled = 0 AND (c.user_a = ?2 OR c.user_b = ?2)").bind(f.id, user).first()) return true;
-  if (await canReadMomentFile(db, user, f.id)) return true;   // 动态里的图片
+  if (await canReadSocialFile(db, user, f.id)) return true;   // 动态 / 群聊里的图片
   return false;
 }
 // 校验附件：必须是自己的文件 / 图片，数量不超限
