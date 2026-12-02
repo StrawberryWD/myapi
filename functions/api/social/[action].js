@@ -19,13 +19,14 @@ const L = {
   GROUP_NAME: 30, NOTICE: 200, MEMBERS: 200, GROUPS_OWNED: 20, MSG: 500, MSG_GAP_MS: 800, MSG_DAILY: 1000, MSG_PAGE: 50, RECALL_MS: 2 * 60 * 1000,
   MOMENT: 1000, MOMENT_GAP_MS: 10000, MOMENT_DAILY: 50, MOMENT_PAGE: 20, IMGS: 9, TAGS: 5, MENTIONS: 10,
   COMMENT: 300, COMMENT_GAP_MS: 3000, COMMENTS_MAX: 200, PREVIEW: 3, LIKERS: 20,
-  NOTIF: 50, SYNC: 20,
+  NOTIF: 50, SYNC: 20, BULLETIN: 100, BULLETIN_ACTIVE: 10, BULLETIN_MAX_MS: 90 * 86400000, BULLETIN_MIN_MS: 60000,
 };
 const EMSG = {
   group_gone: '群聊不存在，或你不在群里', group_name: '请填写群名称（最多 30 字）', group_notice: '群公告最多 200 字', group_full: '群成员最多 200 人',
   group_members: '请至少选择一位同学', group_owner: '只有群主能操作', group_many: '你创建的群太多了', group_nouser: '没有这个用户，或对方无法被邀请：',
   msg_empty: '消息不能为空', msg_len: '消息最多 500 字', msg_limit: '今天发的消息太多了，明天再试', msg_gone: '消息不存在', recall_time: '只能撤回 2 分钟内的消息',
   too_fast: '操作太快啦，稍等几秒再试',
+  bulletin_empty: '请填写广播内容', bulletin_len: '广播最多 100 字', bulletin_time: '截止时间必须在 1 分钟之后、90 天之内', bulletin_full: '正在生效的广播已有 10 条，先删除一些', bulletin_gone: '广播不存在',
   moment_gone: '这条动态不存在或你看不到', moment_empty: '写点什么再发吧', moment_len: '动态最多 1000 字', moment_limit: '今天发的动态太多了，明天再试',
   moment_repost: '只能转发公开的动态', att_gone: '图片不存在', att_many: '最多 9 张图片', msg_att: '一条消息只能带一张图片',
   comment_empty: '评论不能为空', comment_len: '评论最多 300 字', comment_full: '这条动态评论已满', comment_gone: '评论不存在', forbidden: '没有权限',
@@ -71,6 +72,12 @@ async function route({ request, env, params, waitUntil }) {
   const c = { db, b, user, now: Date.now(), isAdmin: ADMINS.includes(user.toLowerCase()) };
   const fn = Object.prototype.hasOwnProperty.call(ACTIONS, params.action) ? ACTIONS[params.action] : null;
   return fn ? fn(c) : json({ ok: false, error: 'not found' }, 404);
+}
+
+// ---------- 辅助：小喇叭 ----------
+async function activeBulletins(c) {
+  const { results } = await c.db.prepare('SELECT id, author, body, created_at, expires_at FROM bulletins WHERE expires_at > ?1 ORDER BY id DESC LIMIT ?2').bind(c.now, L.BULLETIN_ACTIVE).all();
+  return results;
 }
 
 // ---------- 辅助：群 ----------
@@ -511,6 +518,30 @@ const ACTIONS = {
     return json({ ok: true, tags: tags.map((t) => ({ tag: t.tag, count: t.n, heat: t.n * 3 + (t.heat || 0) })), posts });
   },
 
+  // ========== 小喇叭（广播公告）==========
+  // bulletin_list：所有登录用户；返回还没到截止时间的广播，新的在前
+  async bulletin_list(c) { return json({ ok: true, now: c.now, items: await activeBulletins(c) }); },
+  // bulletin_add：仅 admin / root。expires_at（毫秒时间戳）或 hours（小时数）二选一
+  async bulletin_add(c) {
+    if (!c.isAdmin) return fail('forbidden', 403);
+    const body = clean(c.b.body, L.BULLETIN);
+    if (body === null) return fail('bulletin_len');
+    if (!body) return fail('bulletin_empty');
+    const until = c.b.expires_at ? Math.floor(Number(c.b.expires_at)) : c.now + Math.floor(Number(c.b.hours) * 3600000);
+    if (!Number.isFinite(until) || until < c.now + L.BULLETIN_MIN_MS || until > c.now + L.BULLETIN_MAX_MS) return fail('bulletin_time');
+    if ((await activeBulletins(c)).length >= L.BULLETIN_ACTIVE) return fail('bulletin_full');
+    const r = await c.db.prepare('INSERT INTO bulletins (author, body, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)').bind(c.user, body, c.now, until).run();
+    return json({ ok: true, id: r.meta.last_row_id });
+  },
+  // bulletin_delete：仅 admin / root，提前结束一条广播
+  async bulletin_delete(c) {
+    if (!c.isAdmin) return fail('forbidden', 403);
+    const r = await c.db.prepare('DELETE FROM bulletins WHERE id = ?1').bind(toInt(c.b.id)).run();
+    if (!r.meta.changes) return fail('bulletin_gone', 404);
+    await c.db.prepare('DELETE FROM bulletins WHERE expires_at < ?1').bind(c.now - 30 * 86400000).run();   // 顺手清理一个月前过期的
+    return json({ ok: true });
+  },
+
   // ========== 通知 / 同步 ==========
   async notif_list(c) {
     const seen = await seenAt(c);
@@ -536,6 +567,7 @@ const ACTIONS = {
   async sync(c) {
     const unseen = await collectNotifs(c, await seenAt(c), 100);   // 只算一次，省查询次数
     const out = { ok: true, now: c.now, unread: await unreadCounts(c, unseen.length), dm: [], groups: [], notifs: [] };
+    out.bulletins = await activeBulletins(c);
     const since = toInt(c.b.since);
     if (!since) return json(out);
     const from = Math.max(since - 5000, c.now - 3 * 86400000);
