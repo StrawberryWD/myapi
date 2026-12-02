@@ -182,7 +182,7 @@ async function route({ request, env, params, waitUntil }) {
     : null;
   if (!sess || Date.now() - sess.created_at > SESSION_MS) return fail('登录已过期', 401);
   const user = sess.username;
-  await recordAccess(db, request, env, user, 'visit', true, waitUntil);
+  await recordAccess(db, request, env, user, 'visit', true, waitUntil, /^drive_/.test(params.action) ? 'drive' : 'forum');
   const isAdmin = ADMINS.includes(user.toLowerCase());
   const now = Date.now();
   await ensureSchema(db);
@@ -1130,11 +1130,11 @@ async function route({ request, env, params, waitUntil }) {
       if (qu) { args.push(qu); where.push('username = ?' + args.length); }
       if (qi) { args.push(qi); where.push('ip = ?' + args.length); }
       if (b.failed) where.push('ok = 0');
-      if (b.kind === 'login' || b.kind === 'visit') { args.push(b.kind); where.push('kind = ?' + args.length); }
+      if (b.kind === 'login' || b.kind === 'visit' || b.kind === 'page' || b.kind === 'leave') { args.push(b.kind); where.push('kind = ?' + args.length); }
       args.push(Math.max(0, parseInt(b.offset, 10) || 0));
       let rows = [], multi = [];
       try {
-        rows = (await db.prepare(`SELECT id, username, ts, ip, country, ua, via, ok, kind FROM login_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT 100 OFFSET ?${args.length}`).bind(...args).all()).results;
+        rows = (await db.prepare(`SELECT id, username, ts, ip, country, ua, via, ok, kind, area FROM login_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT 100 OFFSET ?${args.length}`).bind(...args).all()).results;
         if (!(b.offset > 0) && !qu && !qi) {
           // 风险提示：最近 7 天内，一个 IP 登录了 3 个以上账号 / 一个账号用了 4 个以上 IP
           const since = Date.now() - 7 * 86400e3;
@@ -1176,7 +1176,7 @@ async function route({ request, env, params, waitUntil }) {
       if (!target) return fail('参数错误');
       let rows = [];
       try {
-        const r = await db.prepare('SELECT ts, ip, country, ua, via, ok, kind FROM login_log WHERE username = ?1 ORDER BY id DESC LIMIT 100 OFFSET ?2').bind(target, Math.max(0, parseInt(b.offset, 10) || 0)).all();
+        const r = await db.prepare('SELECT ts, ip, country, ua, via, ok, kind, area FROM login_log WHERE username = ?1 ORDER BY id DESC LIMIT 100 OFFSET ?2').bind(target, Math.max(0, parseInt(b.offset, 10) || 0)).all();
         rows = r.results;
       } catch (e) {}
       // 同一个 IP 出现在多少个别的账号上（共用 / 小号提示）

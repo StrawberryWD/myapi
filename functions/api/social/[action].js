@@ -66,7 +66,7 @@ async function route({ request, env, params, waitUntil }) {
   }
   if (!sess || Date.now() - sess.created_at > SESSION_MS) return json({ ok: false, error: '登录已过期' }, 401);
   const user = sess.username;
-  await recordAccess(db, request, env, user, 'visit', true, waitUntil);
+  await recordAccess(db, request, env, user, 'visit', true, waitUntil, 'app');
   await ensureSchema(db);
   await ensureSocialSchema(db);
   const c = { db, b, user, now: Date.now(), isAdmin: ADMINS.includes(user.toLowerCase()) };
