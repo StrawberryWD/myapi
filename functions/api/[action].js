@@ -100,7 +100,7 @@ export async function onRequestGet({ env }) {
 }
 
 
-import { recordAccess } from '../_lib/loginlog.js';
+import { recordAccess, trackPage } from '../_lib/loginlog.js';
 import { socialCleanup, SOCIAL_NAME_COLUMNS } from '../_lib/social.js';
 
 export async function onRequestPost(ctx) {
@@ -170,6 +170,11 @@ async function route({ request, env, params, waitUntil }) {
   }
 
   await recordAccess(db, request, env, sess.username, 'visit', true, waitUntil);   // 带着有效登录状态访问任何功能也算一次（30 分钟内同 IP 只记一次）
+
+  if (action === 'track') {   // 网页端上报：打开了哪个区域（/school /app /forum …）、何时离开
+    await trackPage(db, request, env, sess.username, String(body.area || '').slice(0, 16), body.ev === 'leave' ? 'leave' : 'open', waitUntil);
+    return json({ ok: true });
+  }
 
   if (action === 'load') {
     const row = await db.prepare('SELECT data FROM saves WHERE username = ?')

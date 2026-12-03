@@ -22,6 +22,9 @@ export const SOCIAL_SCHEMA = [
   'CREATE INDEX IF NOT EXISTS idx_mtag_tag ON moment_tags (tag, moment_id)',
   'CREATE TABLE IF NOT EXISTS moment_mentions (moment_id INTEGER NOT NULL, username TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (moment_id, username))',
   'CREATE INDEX IF NOT EXISTS idx_mmention_user ON moment_mentions (username, created_at)',
+  // 小喇叭（广播公告）：管理员发布，到 expires_at 之前在各端顶部滚动显示
+  'CREATE TABLE IF NOT EXISTS bulletins (id INTEGER PRIMARY KEY AUTOINCREMENT, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS idx_bulletins_exp ON bulletins (expires_at)',
   // 通知“看到哪儿了”
   'CREATE TABLE IF NOT EXISTS notif_seen (username TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)',
 ];
